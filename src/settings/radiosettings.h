@@ -220,10 +220,13 @@ public:
     int textDecodeFontSize(bool subRx) const;
     void setTextDecodeFontSize(bool subRx, int sizePx);
 
-    // Waterfall SPEED: seconds of history on screen, 0 = Fill (WaterfallGeometry::SpeedStepsSeconds).
-    // A QK4 display setting, the same for every radio; a value that is not a step reads as Fill.
-    int waterfallSpeedSeconds() const;
-    void setWaterfallSpeedSeconds(int seconds);
+    // Waterfall SPEED: the operator's level, 1 (slowest) to 10 (fastest), indexing
+    // WaterfallGeometry::SpeedLevels; 3 is Fill. A QK4 display setting, the same for every radio;
+    // anything outside the ladder reads as Fill. Seconds of history are deliberately NOT stored or
+    // shown - what a level comes to depends on the window height, the #WFH split and the radio's
+    // measured frame rate, so a seconds-valued key moved on its own as any of those drifted.
+    int waterfallSpeedLevel() const;
+    void setWaterfallSpeedLevel(int level);
 
     // Station / operator info
     int iaruRegion() const; // 1, 2, or 3 — drives the panadapter band-plan overlay
@@ -275,7 +278,7 @@ public:
 
 signals:
     void radiosChanged();
-    void waterfallSpeedChanged(int seconds);
+    void waterfallSpeedChanged(int level);
     void kpodEnabledChanged(bool enabled);
     void miraboxN3EnabledChanged(bool enabled);
     void kpa1500EnabledChanged(bool enabled);

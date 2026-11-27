@@ -13,6 +13,7 @@
 #include <QSet>
 #include "ui/popups/confirmpopup.h"
 #include "ui/popups/displaypopupwidget.h"
+#include "dsp/waterfallgeometry.h"
 #include "ui/styling/k4glyphs.h"
 #include "ui/styling/k4styles.h"
 #include "ui/popups/lineoutpopup.h"
@@ -32,6 +33,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSlider>
 #include <QSignalSpy>
 #include <QStackedWidget>
 #include <QTemporaryDir>
@@ -325,6 +327,93 @@ private slots:
         QVERIFY(!buttonWithText(bar, "FILTER\nNONE"));
     }
 
+    // --- FeatureMenuBar SSNR RESET (R40) ---
+
+    void ssnrResetKeyShownOnlyForSsnr() {
+        // The K4 shows RESET in the NR ADJUST group for SSNR and not for LMS; QK4 mirrors that, and
+        // the key must not leak into the other features' bars.
+        QWidget host;
+        auto *bar = new FeatureMenuBar(&host);
+        bar->setNrEngine(FeatureMenuBar::Lms);
+        bar->showForFeature(FeatureMenuBar::NrAdjust, &host);
+        QPushButton *lmsReset = buttonWithText(bar, "RESET");
+        QVERIFY(lmsReset);
+        QVERIFY(!lmsReset->isVisible()); // present in the row, hidden in LMS
+
+        QSignalSpy spy(bar, &FeatureMenuBar::ssnrResetRequested);
+        bar->setNrEngine(FeatureMenuBar::Ssnr);
+        QVERIFY(lmsReset->isVisible());
+        lmsReset->click();
+        QCOMPARE(spy.count(), 1);
+
+        // The bar must NOT resize when the engine changes: switching LMS <-> SSNR used to shift
+        // every key sideways under the cursor. The card keeps its widest width and the value label
+        // absorbs the space the hidden RESET key leaves.
+        const int ssnrWidth = bar->width();
+        bar->setNrEngine(FeatureMenuBar::Lms);
+        QVERIFY(!lmsReset->isVisible());
+        QCOMPARE(bar->width(), ssnrWidth);
+        bar->setNrEngine(FeatureMenuBar::Ssnr);
+        QCOMPARE(bar->width(), ssnrWidth);
+
+        // Every other feature: no RESET on screen.
+        for (const auto feature : {FeatureMenuBar::Attenuator, FeatureMenuBar::NbLevel, FeatureMenuBar::ManualNotch}) {
+            bar->showForFeature(feature, &host);
+            QPushButton *key = buttonWithText(bar, "RESET");
+            QVERIFY(key && !key->isVisible());
+        }
+    }
+
+    // --- SideControlPanel mute ---
+
+    void clickingAReceiverNameMutesItAndKeepsTheSlider() {
+        SideControlPanel panel;
+        QLabel *mainName = nullptr;
+        QLabel *subName = nullptr;
+        for (QLabel *l : panel.findChildren<QLabel *>()) {
+            if (l->text() == "MAIN")
+                mainName = l;
+            else if (l->text() == "SUB")
+                subName = l;
+        }
+        QVERIFY(mainName && subName);
+
+        // Nothing is drawn over the sliders: the name goes red and its slider greys out, both
+        // through the muted style flag.
+        QSlider *mainSlider = nullptr;
+        for (QSlider *s : panel.findChildren<QSlider *>())
+            if (!mainSlider)
+                mainSlider = s;
+        QVERIFY(mainSlider);
+        QVERIFY(panel.findChildren<QLabel *>().isEmpty() || !mainName->property(K4Styles::MutedProperty).toBool());
+
+        const int volumeBefore = panel.volume();
+        QSignalSpy mainSpy(&panel, &SideControlPanel::mainMuteToggled);
+        QSignalSpy subSpy(&panel, &SideControlPanel::subMuteToggled);
+
+        QTest::mouseClick(mainName, Qt::LeftButton);
+        QCOMPARE(mainSpy.count(), 1);
+        QCOMPARE(mainSpy.at(0).at(0).toBool(), true);
+        QCOMPARE(subSpy.count(), 0); // one receiver at a time
+        QCOMPARE(panel.volume(), volumeBefore);
+        QVERIFY(mainName->property(K4Styles::MutedProperty).toBool());
+        QVERIFY(mainSlider->property(K4Styles::MutedProperty).toBool());
+        QVERIFY(!subName->property(K4Styles::MutedProperty).toBool());
+        QVERIFY(mainSlider->isEnabled()); // still draggable while muted
+
+        QTest::mouseClick(mainName, Qt::LeftButton);
+        QCOMPARE(mainSpy.count(), 2);
+        QCOMPARE(mainSpy.at(1).at(0).toBool(), false);
+        QCOMPARE(panel.volume(), volumeBefore);
+        QVERIFY(!mainName->property(K4Styles::MutedProperty).toBool());
+        QVERIFY(!mainSlider->property(K4Styles::MutedProperty).toBool());
+
+        QTest::mouseClick(subName, Qt::LeftButton);
+        QCOMPARE(subSpy.count(), 1);
+        QCOMPARE(subSpy.at(0).at(0).toBool(), true);
+        QCOMPARE(mainSpy.count(), 2);
+    }
+
     // --- LineOutPopupWidget ---
 
     void lineOutRightRefusedWhileLinked() {
@@ -426,9 +515,12 @@ private slots:
                 speed = g;
         }
         QVERIFY(wtrfall && speed);
-        QCOMPARE(speed->value(), QStringLiteral("Fill"));
-        popup.setWaterfallSpeed(120);
-        QCOMPARE(speed->value(), QStringLiteral("120s"));
+        // SPEED shows a bare level, 1..10. WHY not the seconds it comes to: those move with the
+        // window height, the #WFH split and the measured frame rate, so the key changed on its own
+        // while nothing was touched. The popup only shows the number it is given.
+        QCOMPARE(speed->value(), QString::number(WaterfallGeometry::SpeedLevelFill));
+        popup.setWaterfallSpeedLevel(7);
+        QCOMPARE(speed->value(), QStringLiteral("7"));
 
         DisplayMenuButton *panKey = nullptr;
         int rowRight = 0;

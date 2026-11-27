@@ -309,6 +309,19 @@ target_include_directories(test_bandplan PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_bandplan Qt6::Core Qt6::Gui Qt6::Test)
 add_test(NAME BandPlanTests COMMAND test_bandplan)
 
+# Graphic-equalizer popup: band behaviour and the popup opacity invariant (offscreen)
+add_executable(test_eqpopup
+    test_eqpopup.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/popups/rxeqpopupwidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/popups/k4popupbase.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/widgets/featuremenubar.cpp
+)
+target_link_libraries(test_eqpopup qk4_test_widgets)
+target_include_directories(test_eqpopup PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_eqpopup Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+add_test(NAME EqPopupTests COMMAND test_eqpopup)
+set_tests_properties(EqPopupTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # KPA1500 sub-antenna enable map + antenna labels
 add_executable(test_kpa1500antennas test_kpa1500antennas.cpp)
 target_link_libraries(test_kpa1500antennas qk4_test_common)
@@ -340,6 +353,20 @@ target_include_directories(test_menumodel PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_menumodel Qt6::Core Qt6::Test)
 add_test(NAME MenuModelTests COMMAND test_menumodel)
 
+# Frequency memories (MCDF/MC). Qt6::Gui comes in through BandPlan, which the MEM/GEN page split
+# uses for its ham-band test and which returns QColor for the strip.
+add_executable(test_memorymodel test_memorymodel.cpp
+    ${CMAKE_SOURCE_DIR}/src/models/memorymodel.cpp
+    ${CMAKE_SOURCE_DIR}/src/utils/bandplan.cpp
+)
+target_include_directories(test_memorymodel PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memorymodel Qt6::Core Qt6::Gui Qt6::Test)
+add_test(NAME MemoryModelTests COMMAND test_memorymodel)
+# Links Qt6::Gui, so it needs a platform plugin. On a developer's Mac it silently finds cocoa and
+# passes; CI's Linux container has no display and the test aborts with "no Qt platform plugin could
+# be initialized". Every other Gui-linking test here carries this line.
+set_tests_properties(MemoryModelTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # Menu overlay across disconnect/reconnect (#124) — the overlay against a real MenuModel, offscreen.
 add_executable(test_menuoverlay test_menuoverlay.cpp
     ${CMAKE_SOURCE_DIR}/src/models/menumodel.cpp
@@ -349,6 +376,20 @@ target_include_directories(test_menuoverlay PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_menuoverlay Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
 add_test(NAME MenuOverlayTests COMMAND test_menuoverlay)
 set_tests_properties(MenuOverlayTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# The RCL / STO memory list overlay against a real MemoryModel, offscreen — including the
+# disconnect/reconnect path that #124 made a rule about.
+add_executable(test_memoryoverlay test_memoryoverlay.cpp
+    ${CMAKE_SOURCE_DIR}/src/models/memorymodel.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/overlays/memoryoverlay.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/popups/bandpopupwidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/popups/k4popupbase.cpp
+    ${CMAKE_SOURCE_DIR}/src/utils/radioutils.cpp)
+target_link_libraries(test_memoryoverlay qk4_test_widgets qk4_test_radiostate)
+target_include_directories(test_memoryoverlay PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memoryoverlay Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+add_test(NAME MemoryOverlayTests COMMAND test_memoryoverlay)
+set_tests_properties(MemoryOverlayTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # RX playout: sink size per SL tier and the jitter policy, with a simulated network and device.
 add_executable(test_rxplayout test_rxplayout.cpp)

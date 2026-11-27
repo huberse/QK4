@@ -25,46 +25,112 @@ float rowShiftFor(qint64 viewportBottomFramebufferRow, int devicePxPerRow) {
     return -static_cast<float>(phase) / static_cast<float>(devicePxPerRow);
 }
 
-int visibleRowsFor(float waterfallHeightPx, int storedRows, int minRows, int devicePxPerRow) {
+int visibleRowsFor(float waterfallHeightPx, int storedRows, int minRows, qreal framebufferPixelsPerPanelPixel) {
     if (storedRows <= 0)
         return 0;
     // One row is always reserved for the write head: showing all storedRows would wrap the window
     // onto the whole ring and put the in-flight row back on screen.
     const int maxRows = storedRows - 1;
-    const int wanted =
-        static_cast<int>(std::lround(waterfallHeightPx / static_cast<float>((std::max)(1, devicePxPerRow))));
+    const double perPanel =
+        framebufferPixelsPerPanelPixel > 0.0 ? static_cast<double>(framebufferPixelsPerPanelPixel) : 1.0;
+    const int wanted = static_cast<int>(std::lround(static_cast<double>(waterfallHeightPx) / perPanel));
     return qBound(qMin(minRows, maxRows), wanted, maxRows);
 }
 
-bool isSpeedStep(int seconds) {
-    return std::find(SpeedStepsSeconds.begin(), SpeedStepsSeconds.end(), seconds) != SpeedStepsSeconds.end();
+int clampSpeedLevel(int level) {
+    if (level < SpeedLevelMin || level > SpeedLevelMax)
+        return SpeedLevelFill; // anything saved by an older build lands somewhere sane
+    return level;
 }
 
-int stepSpeed(int seconds, int delta) {
-    const auto it = std::find(SpeedStepsSeconds.begin(), SpeedStepsSeconds.end(), seconds);
-    const int index = it == SpeedStepsSeconds.end() ? 0 : static_cast<int>(it - SpeedStepsSeconds.begin());
-    const int last = static_cast<int>(SpeedStepsSeconds.size()) - 1;
-    return SpeedStepsSeconds[static_cast<std::size_t>(std::clamp(index + delta, 0, last))];
+namespace {
+const SpeedLevel &levelAt(int level) {
+    return SpeedLevels[static_cast<std::size_t>(clampSpeedLevel(level) - 1)];
+}
+// Below this a level draws Fill's picture under another number, so it is not offered.
+constexpr float kAboveFill = 1.001f;
+} // namespace
+
+float physicalRowHeightFor(int level, qreal dpr, qreal framebufferPixelsPerPanelPixel) {
+    const SpeedLevel &entry = levelAt(level);
+    if (entry.unit == RowUnit::PanelPixel)
+        return entry.rowHeight; // Fill and the folds: one row per physical pixel of the panel
+    const double logicalToFramebuffer = dpr > 0.0 ? static_cast<double>(dpr) : 1.0;
+    const double framebufferPerPhysical =
+        framebufferPixelsPerPanelPixel > 0.0 ? static_cast<double>(framebufferPixelsPerPanelPixel) : 1.0;
+    const double physical = static_cast<double>(entry.rowHeight) * logicalToFramebuffer / framebufferPerPhysical;
+    // A logical pixel can be smaller than a panel pixel, and a row never is: at that point the level
+    // simply IS Fill, which is correct rather than a fault. speedLevelFits withdraws it.
+    return static_cast<float>((std::max)(1.0, physical));
 }
 
-QString speedLabel(int seconds) {
-    return seconds <= SpeedFill ? QStringLiteral("Fill") : QStringLiteral("%1s").arg(seconds);
+double secondsOnScreen(int pixelRows, int level, double lineRateHz, qreal dpr, qreal framebufferPerPanel) {
+    if (pixelRows <= 0 || lineRateHz <= 0.0)
+        return 0.0;
+    const SpeedPlan plan = speedPlanFor(pixelRows, level, dpr, framebufferPerPanel);
+    return static_cast<double>(plan.visibleRows) * plan.framesPerRow / lineRateHz;
 }
 
-SpeedPlan speedPlanFor(int pixelRows, double lineRateHz, int seconds) {
-    if (seconds <= SpeedFill || lineRateHz <= 0.0 || pixelRows <= 0)
-        return SpeedPlan{pixelRows, 1};
-    const double frames = seconds * lineRateHz; // frames that make up the history asked for
-    if (frames >= pixelRows) {
-        const long perRow = std::lround(frames / pixelRows);
-        return SpeedPlan{pixelRows, static_cast<int>(std::clamp(perRow, 1L, static_cast<long>(MaxFramesPerRow)))};
+SpeedPlan speedPlanFor(int pixelRows, int level, qreal dpr, qreal framebufferPerPanel) {
+    if (pixelRows <= 0)
+        return SpeedPlan{pixelRows, 1, 1.0f};
+    const SpeedLevel &entry = levelAt(level);
+    if (entry.framesPerRow > 1) {
+        // Slower than Fill: still one row per panel pixel, but each row is several frames peak
+        // folded together, so the same height holds more history.
+        return SpeedPlan{pixelRows, (std::min)(entry.framesPerRow, MaxFramesPerRow), 1.0f};
     }
-    const long perRow = (std::max)(1L, std::lround(pixelRows / frames)); // whole pixel rows per row
-    if (perRow == 1)
-        return SpeedPlan{pixelRows, 1, 1};
-    // WHY at least 2: one row would be the whole waterfall in one colour band.
-    const int rows = (std::max)(2, static_cast<int>(pixelRows / perRow));
-    return SpeedPlan{rows, 1, static_cast<int>(perRow)};
+    const float height = physicalRowHeightFor(level, dpr, framebufferPerPanel);
+    if (height <= kAboveFill)
+        return SpeedPlan{pixelRows, 1, 1.0f};
+    // Faster than Fill: each frame is its own row, drawn `height` physical pixel rows tall. The
+    // height is not rounded to a whole number - the shader's cubic reconstruction takes a continuous
+    // phase, so it does not need one.
+    // WHY at least 2 rows: one row would be the whole waterfall in a single colour band.
+    const int rows = (std::max)(2, static_cast<int>(std::lround(static_cast<double>(pixelRows) / height)));
+    return SpeedPlan{(std::min)(rows, pixelRows), 1, height};
+}
+
+bool speedLevelFits(int level, int pixelRows, int minRows, qreal dpr, qreal framebufferPerPanel) {
+    if (level < SpeedLevelMin || level > SpeedLevelMax)
+        return false;
+    const SpeedLevel &entry = SpeedLevels[static_cast<std::size_t>(level - 1)];
+    if (entry.unit == RowUnit::PanelPixel)
+        return true; // Fill and the folds keep every row the height can hold
+    if (physicalRowHeightFor(level, dpr, framebufferPerPanel) <= kAboveFill)
+        return false; // it would draw Fill's picture under another number
+    return speedPlanFor(pixelRows, level, dpr, framebufferPerPanel).visibleRows >= minRows;
+}
+
+int stepSpeedLevel(int level, int delta, int pixelRows, int minRows, qreal dpr, qreal framebufferPerPanel) {
+    int current = clampSpeedLevel(level);
+    if (delta == 0)
+        return current;
+    const int direction = delta > 0 ? 1 : -1;
+    for (int remaining = std::abs(delta); remaining > 0; --remaining) {
+        int candidate = current;
+        for (;;) {
+            const int next = candidate + direction;
+            if (next < SpeedLevelMin || next > SpeedLevelMax)
+                return current; // ran off the ladder: stay on the last level that fits
+            candidate = next;
+            if (speedLevelFits(candidate, pixelRows, minRows, dpr, framebufferPerPanel))
+                break;
+        }
+        current = candidate;
+    }
+    return current;
+}
+
+float scrollPhaseFor(int rowsAdvanced, int storedRows, double elapsedMs, double msPerRow) {
+    if (storedRows <= 0 || rowsAdvanced <= 0 || msPerRow <= 0.0)
+        return 0.0f;
+    const double rows = (std::min)(rowsAdvanced, MaxScrollLagRows);
+    const double travelled = std::clamp(elapsedMs / msPerRow, 0.0, rows);
+    const double remaining = rows - travelled;
+    // Negative, like rowShiftFor: the ring has already advanced, so V has to be pulled back toward
+    // the older rows and released to zero as the interval runs out.
+    return static_cast<float>(-remaining / static_cast<double>(storedRows));
 }
 
 void foldPeak(quint8 *row, const quint8 *frame, int count) {

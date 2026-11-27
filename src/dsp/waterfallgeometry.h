@@ -1,7 +1,6 @@
 #ifndef DSP_WATERFALLGEOMETRY_H
 #define DSP_WATERFALLGEOMETRY_H
 
-#include <QString>
 #include <QtGlobal>
 
 #include <array>
@@ -47,46 +46,133 @@ int devicePxPerRowFor(qreal framebufferPixelsPerPanelPixel);
 // the caller must keep visibleRows <= storedRows - 2 whenever this is non-zero.
 float rowShiftFor(qint64 viewportBottomFramebufferRow, int devicePxPerRow);
 
-// Rows to draw for a waterfall this tall, one row per devicePxPerRow device pixels, clamped to what
-// is stored less the row reserved for the write head. pxPerRow above devicePxPerRow means a clamp
-// bit and the blur is back.
-int visibleRowsFor(float waterfallHeightPx, int storedRows, int minRows, int devicePxPerRow = 1);
-
-// ---- Speed: how many seconds of history the waterfall shows -----------------------------------
+// Rows to draw for a waterfall this tall: one row per PHYSICAL pixel of the panel, clamped to what
+// is stored less the row reserved for the write head. A result below the height over the ratio means
+// the clamp bit and the rows are stretched.
 //
-// SPEED is a QK4 display setting (the K4 has no such command; Flex calls it the waterfall "rate").
-// It never changes how often the radio sends spectrum frames (#FPS): it changes how much screen each
-// frame takes. 0 is Fill, today's behaviour: one stored row per pixel row, so the history on screen
-// follows the window's height. A number is that many seconds on screen at any window size:
-//   - slower than Fill: several frames fold into one row (each bin's peak, so a short burst stays
-//     visible), and the window keeps one row per pixel row;
-//   - faster than Fill: each frame is its own row, fewer rows are shown, and each is drawn a whole
-//     number of pixel rows tall. WHY whole: 450 rows over 607 px drew rows of 1 and 2 px in a pattern
-//     fixed on screen, so a trace changed thickness and the scroll step changed size as it moved down -
-//     the uneven step one row per pixel row exists to avoid. Where the closest whole number is 1, the
-//     plan is Fill: a few seconds more history beats uneven rows.
-inline constexpr std::array<int, 6> SpeedStepsSeconds{0, 15, 30, 60, 120, 240};
-inline constexpr int SpeedFill = 0;
-inline constexpr int MaxFramesPerRow = 64;
+// framebufferPixelsPerPanelPixel is PanelScale's real-valued ratio, not a whole number. WHY it need
+// not be whole any more: the shader reconstructs rows with a cubic kernel at a continuous phase, so
+// a row 1.566 framebuffer pixels tall is drawn as 1.566. Before that, only a whole factor could be
+// honoured and macOS's fractional "scaled" modes fell through to one row per FRAMEBUFFER pixel - on
+// a 4K panel driven at 3008x1692 that is 0.64 of a panel pixel per row, so the display pipeline
+// merged about three rows into every two panel pixels and the detail went with it (Mike's test
+// configuration, 2026-11-26).
+int visibleRowsFor(float waterfallHeightPx, int storedRows, int minRows, qreal framebufferPixelsPerPanelPixel = 1.0);
 
-// The step `delta` places from `seconds` (clamped to the ends); an unknown value counts as Fill.
-int stepSpeed(int seconds, int delta);
-
-// True for a value SpeedStepsSeconds holds.
-bool isSpeedStep(int seconds);
-
-// "Fill", "15s" ...
-QString speedLabel(int seconds);
-
-struct SpeedPlan {
-    int visibleRows = 0;     // rows drawn over the waterfall's height
-    int framesPerRow = 1;    // spectrum frames folded into each stored row
-    int pixelRowsPerRow = 1; // pixel rows each drawn row covers (faster than Fill: a whole number > 1)
+// ---- Speed: how a stored row maps onto the screen ---------------------------------------------
+//
+// SPEED is a QK4 display setting (the K4 has no such command). It never changes how often the radio
+// sends spectrum frames (#FPS): it changes how much screen each frame takes.
+//
+// The operator sees a plain number, 1 (slowest, most history) to 10 (fastest). WHY a bare ordinal
+// and not seconds: the seconds a level comes to depend on the window height, the #WFH split and the
+// radio's measured frame rate, so a seconds-valued key moved on its own as any of the three drifted,
+// and a level sitting near a rounding boundary flickered between two numbers with nothing touched
+// (SPEED 1/3 over 693 rows at 14.9 Hz computes 15.50 s exactly). Those are QK4's internals; the
+// operator picks a speed and watches the screen. Seconds remain in the qk4.spectrum.diag line, for
+// whoever is debugging it.
+//
+// The number is a fixed index into this table, not a position in whatever happens to fit. A level
+// the current window is too short for is SKIPPED when stepping, never renumbered, so level 7 is the
+// same speed whatever size the window is.
+enum class RowUnit {
+    // One row per PHYSICAL pixel of the panel: the sharpest picture and the longest history the
+    // display can hold. A 4K panel is meant to get more of both than a 1080p one.
+    PanelPixel,
+    // A vertical magnification, counted in LOGICAL pixels so the picture travels at the same visible
+    // speed on every display. Counting it in framebuffer pixels made the same level scroll at half
+    // the speed and hold twice the history on a 2x panel (bench, 2026-11-26).
+    LogicalPixel,
 };
 
-// pixelRows is visibleRowsFor's answer for this height (one row per pixel row); lineRateHz the
-// measured rate frames become rows (0 before it is known, which plans Fill).
-SpeedPlan speedPlanFor(int pixelRows, double lineRateHz, int seconds);
+struct SpeedLevel {
+    int framesPerRow = 1; // above 1, that many frames peak-folded into each row
+    RowUnit unit = RowUnit::PanelPixel;
+    float rowHeight = 1.0f; // in `unit`s
+};
+
+// Slowest first. WHY it stops at a 3x fold and not 4x: at a 647-row waterfall and 16 Hz, 3x is
+// already two minutes - long enough to watch eight FT8 cycles or a band opening, which is a real
+// propagation view. 4x was 2.7 minutes, which is nobody's workflow (Mike, 2026-11-26).
+//
+// WHY the fast side starts at one logical pixel rather than two: Fill is one PANEL pixel, so on a 2x
+// display a two-logical-pixel level is four times Fill, and everything between 41 s and 10 s was
+// unreachable - the range an operator actually watches. One logical pixel halves that first jump,
+// and on a 1x display it IS Fill, so it withdraws itself there.
+inline constexpr std::array<SpeedLevel, 10> SpeedLevels{{
+    {3, RowUnit::PanelPixel, 1.0f},   // 1  slowest
+    {2, RowUnit::PanelPixel, 1.0f},   // 2
+    {1, RowUnit::PanelPixel, 1.0f},   // 3  Fill
+    {1, RowUnit::LogicalPixel, 1.0f}, // 4
+    {1, RowUnit::LogicalPixel, 1.5f}, // 5
+    {1, RowUnit::LogicalPixel, 2.0f}, // 6
+    {1, RowUnit::LogicalPixel, 3.0f}, // 7
+    {1, RowUnit::LogicalPixel, 4.0f}, // 8
+    {1, RowUnit::LogicalPixel, 6.0f}, // 9
+    {1, RowUnit::LogicalPixel, 8.0f}, // 10 fastest
+}};
+inline constexpr int SpeedLevelMin = 1;
+inline constexpr int SpeedLevelMax = static_cast<int>(SpeedLevels.size());
+inline constexpr int SpeedLevelFill = 3;
+inline constexpr int MaxFramesPerRow = 64;
+
+// `level` held to the table, with anything unrecognised landing on Fill.
+int clampSpeedLevel(int level);
+
+// Physical pixel rows one drawn row covers at `level` on a display with this device pixel ratio and
+// framebuffer-to-panel ratio.
+//
+// The answer need not be a whole number (dpr 1.5 at three logical pixels is 4.5). That is safe
+// because the shader reconstructs rows with a cubic kernel at a continuous phase instead of snapping
+// each row to a texel centre. The snap is what turned a fractional height into rows of 12 and 13
+// pixels in a pattern that slid through the picture as it scrolled.
+float physicalRowHeightFor(int level, qreal dpr, qreal framebufferPixelsPerPanelPixel);
+
+// Seconds of history `level` puts on screen over `pixelRows` at `lineRateHz`. 0 when the rate is not
+// known yet, which is the first second or so of a connection. DIAGNOSTIC ONLY - this number is not
+// shown to the operator; see the note at the top of this section.
+double secondsOnScreen(int pixelRows, int level, double lineRateHz, qreal dpr, qreal framebufferPerPanel);
+
+struct SpeedPlan {
+    int visibleRows = 0;          // rows drawn over the waterfall's height
+    int framesPerRow = 1;         // spectrum frames folded into each stored row
+    float pixelRowsPerRow = 1.0f; // physical pixel rows each drawn row covers; fractional is fine
+};
+
+// pixelRows is visibleRowsFor's answer for this height (one row per panel pixel). Exact in the sense
+// that matters: nothing here reads a measured frame rate, so the plan cannot hop between two answers
+// as the rate drifts.
+SpeedPlan speedPlanFor(int pixelRows, int level, qreal dpr, qreal framebufferPerPanel);
+
+// Whether `level` is worth offering for a waterfall this tall on this display. A level is withdrawn
+// when it would leave fewer than `minRows` rows - a handful of thick colour bands is not a waterfall
+// - or when its rows would come out no taller than Fill's, where it would draw Fill's picture under
+// another number. Fill and the folds always fit: they keep every row the height can hold.
+bool speedLevelFits(int level, int pixelRows, int minRows, qreal dpr, qreal framebufferPerPanel);
+
+// The level `delta` places from `level`, walking past the ones this window is too short for and
+// stopping where it runs out rather than landing on one that does not fit.
+int stepSpeedLevel(int level, int delta, int pixelRows, int minRows, qreal dpr, qreal framebufferPerPanel);
+
+// The sub-row scroll residual, in texture-V units, to ADD to V (so <= 0, like rowShiftFor).
+//
+// WHY: a row arrives every 1/lineRate seconds - about 66 ms at 15 Hz - and the ring's write row
+// jumps a whole row the instant it does. At Fill that jump is one physical pixel and nobody can see
+// it; at SPEED 1/12 it is twelve, so the picture stands still for four display refreshes and then
+// lurches twelve pixels, fifteen times a second. That is the stutter.
+//
+// So the ring advances immediately and the shader is handed a residual that starts at the whole
+// distance just jumped and closes to zero over the measured row interval. The travel is spread
+// across every refresh in between, and the picture moves instead of lurching. Returns 0 before a
+// rate has been measured and during a pause, where animating against a guess would be worse than
+// not animating at all.
+//
+// Capped at MaxScrollLagRows because that is all the shader reserves below the oldest visible row.
+// A larger residual drags V past what the tap clamp allows, which pins every tap to one row and
+// draws the whole waterfall as vertical streaks of a single spectrum - seen on the bench on
+// 2026-11-26 when the caller accumulated a row per frame instead of replacing it.
+inline constexpr int MaxScrollLagRows = 2;
+float scrollPhaseFor(int rowsAdvanced, int storedRows, double elapsedMs, double msPerRow);
 
 // Folds one frame's row into the row being built: each byte the larger of the two, so the brightest
 // moment of every bin over the frames survives (bytes are palette positions, rising with dBm).

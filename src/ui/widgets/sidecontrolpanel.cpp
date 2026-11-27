@@ -219,6 +219,14 @@ void SideControlPanel::setupUi() {
 
     connect(m_subVolumeSlider, &QSlider::valueChanged, this, &SideControlPanel::subVolumeChanged);
 
+    // The receiver names are the mute keys. An event filter rather than a QPushButton: these are
+    // measured and width-matched as labels above, and a button would bring its own frame and
+    // padding into a row whose geometry the layout tests pin.
+    for (QLabel *name : {m_volumeLabel, m_subVolumeLabel}) {
+        name->setCursor(Qt::PointingHandCursor);
+        name->installEventFilter(this);
+    }
+
     // WHY stretch 1: the status group sits on the panel's bottom edge, level with the bottom of the
     // panadapter. A factor above 0 gives this spacer every spare pixel before any item, whatever
     // size policy a control above it ends up with.
@@ -688,9 +696,13 @@ void SideControlPanel::setServerManagerActive(bool active) {
 
 QLabel *SideControlPanel::createVolumeName(const QString &text, const char *color) {
     auto *label = new QLabel(text, this);
-    label->setStyleSheet(QString("color: %1; font-size: %2px; font-weight: bold;")
-                             .arg(color)
-                             .arg(K4Styles::Dimensions::FontSizeCaption));
+    // The name is the mute key, so it is also the mute indicator: red while that receiver is muted.
+    label->setStyleSheet(
+        QString("QLabel { color: %1; font-size: %2px; font-weight: bold; }"
+                "%3 { color: %4; }")
+            .arg(QLatin1StringView(color))
+            .arg(K4Styles::Dimensions::FontSizeCaption)
+            .arg(K4Styles::whenFlag("QLabel", K4Styles::MutedProperty), QLatin1StringView(K4Styles::Colors::TextRed)));
     label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     return label;
 }
@@ -700,8 +712,21 @@ QSlider *SideControlPanel::createVolumeSlider(int value, const char *color) {
     slider->setRange(0, 100);
     slider->setValue(value); // Restored from settings (default 45%)
     slider->setMinimumHeight(K4Styles::Dimensions::SliderMinHeight);
-    slider->setStyleSheet(K4Styles::sliderHorizontal(K4Styles::Colors::DarkBackground, color));
+    slider->setStyleSheet(K4Styles::volumeSlider(K4Styles::Colors::DarkBackground, color));
     return slider;
+}
+
+void SideControlPanel::setReceiverMuted(bool sub, bool muted) {
+    bool &flag = sub ? m_subMuted : m_mainMuted;
+    if (flag == muted)
+        return;
+    flag = muted;
+    K4Styles::setStyleFlag(sub ? m_subVolumeLabel : m_volumeLabel, K4Styles::MutedProperty, muted);
+    K4Styles::setStyleFlag(sub ? m_subVolumeSlider : m_volumeSlider, K4Styles::MutedProperty, muted);
+    if (sub)
+        emit subMuteToggled(muted);
+    else
+        emit mainMuteToggled(muted);
 }
 
 QHBoxLayout *SideControlPanel::createVolumeRow(QLabel *name, QSlider *slider) {
@@ -764,6 +789,18 @@ void SideControlPanel::updateBalance(int mode, int offset) {
 }
 
 bool SideControlPanel::eventFilter(QObject *watched, QEvent *event) {
+    // A left click on a receiver's name toggles its mute.
+    if (event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+        if (watched == m_volumeLabel) {
+            setReceiverMuted(/*sub=*/false, !m_mainMuted);
+            return true;
+        }
+        if (watched == m_subVolumeLabel) {
+            setReceiverMuted(/*sub=*/true, !m_subMuted);
+            return true;
+        }
+    }
+
     // Handle right-click on TX function buttons
     if (event->type() == QEvent::MouseButtonPress) {
         auto *mouseEvent = static_cast<QMouseEvent *>(event);

@@ -46,6 +46,12 @@ void SpectrumController::clearDisplays() {
         m_vfoB->showNormal();
 }
 
+int SpectrumController::speedLevelAfter(int level, int delta) const {
+    // Main's geometry decides which levels are worth offering: it is the pan the operator is
+    // watching when they press the key.
+    return m_panA.pad->speedLevelAfter(level, delta);
+}
+
 void SpectrumController::setAmplitudeUnits(bool useSUnits) {
     for (PanUi *ui : {&m_panA, &m_panB})
         if (ui->pad)
@@ -183,11 +189,11 @@ void SpectrumController::setupSpectrumUI(QWidget *parentWidget, VFOWidget *vfoA,
     });
     // Waterfall SPEED is a QK4 setting, not the radio's: both pans follow it (the mini-pans do not
     // scroll a history long enough for it to matter).
-    const auto applyWaterfallSpeed = [this](int seconds) {
-        m_panA.pad->setWaterfallSpeedSeconds(seconds);
-        m_panB.pad->setWaterfallSpeedSeconds(seconds);
+    const auto applyWaterfallSpeed = [this](int level) {
+        m_panA.pad->setWaterfallSpeedLevel(level);
+        m_panB.pad->setWaterfallSpeedLevel(level);
     };
-    applyWaterfallSpeed(RadioSettings::instance()->waterfallSpeedSeconds());
+    applyWaterfallSpeed(RadioSettings::instance()->waterfallSpeedLevel());
     connect(RadioSettings::instance(), &RadioSettings::waterfallSpeedChanged, this, applyWaterfallSpeed);
     // #WBS is the LCD's waterfall colour range; QK4 draws what the LCD shows, so every pan uses it.
     connect(m_radioState, &RadioState::waterfallColorRangeChanged, this, [this](int db) {
@@ -701,6 +707,18 @@ void SpectrumController::onSpectrumData(int receiver, const QByteArray &payload,
         m_panA.pad->updateSpectrum(payload, binsOffset, binCount, centerFreq, sampleRate, noiseFloor);
     } else if (receiver == 1) {
         m_panB.pad->updateSpectrum(payload, binsOffset, binCount, centerFreq, sampleRate, noiseFloor);
+    }
+
+    // The mini-pan borrows this receiver's REF, and REF is only meaningful at the resolution
+    // bandwidth it was derived for: AutoRef places the noise at REF on THIS pan, whose bins are far
+    // wider than the mini-pan's. Tell the mini-pan what that width is so it can correct for its own
+    // (SpectrumScale::refOffsetForBinWidth). The tier span is the sample rate in kHz, as
+    // PanadapterRhiWidget reads it, and the bin count is the frame's own.
+    const double hzPerBin = binCount > 0 ? static_cast<double>(sampleRate) * 1000.0 / binCount : 0.0;
+    if (receiver == 0) {
+        m_vfoA->setMiniPanReferenceBinWidthHz(hzPerBin);
+    } else if (receiver == 1) {
+        m_vfoB->setMiniPanReferenceBinWidthHz(hzPerBin);
     }
 }
 

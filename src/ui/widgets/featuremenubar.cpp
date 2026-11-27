@@ -18,28 +18,33 @@ FeatureMenuBar::FeatureMenuBar(QWidget *parent) : K4PopupBase(parent) {
 }
 
 void FeatureMenuBar::setupUi() {
-    auto *layout = new QHBoxLayout(this);
-    // Card = the keys plus a thin frame; the base's shadow margin surrounds it.
-    const int sm = K4Styles::Dimensions::ShadowMargin;
-    layout->setContentsMargins(sm + CardPaddingH, sm + CardPaddingV, sm + CardPaddingH, sm + CardPaddingV);
+    // Every key is a child of the opaque panel, not of the popup: the value key's sheet is
+    // `background: transparent`, and over a popup that never erases its buffer that left the stray
+    // line under the value. See K4PopupBase::contentPanel().
+    QWidget *panel = contentPanel();
+    auto *layout = new QHBoxLayout(panel);
+    // Card = the keys plus a thin frame; the panel already starts inside the base's shadow margin.
+    layout->setContentsMargins(CardPaddingH, CardPaddingV, CardPaddingH, CardPaddingV);
     layout->setSpacing(RowSpacing);
 
     // Title — non-interactive label across all features.
-    m_titleLabel = new QPushButton("ATTENUATOR", this);
+    m_titleLabel = new QPushButton("ATTENUATOR", panel);
     m_titleLabel->setFixedSize(140, K4Styles::Dimensions::ButtonHeightMedium);
     m_titleLabel->setFocusPolicy(Qt::NoFocus);
     m_titleLabel->setStyleSheet(K4Styles::menuBarButtonSmall());
 
     // OFF/ON toggle button — use menuBarButtonSmall (no vertical padding, 12px font)
     // instead of menuBarButton (6px padding, 11px font) so text baseline matches labels
-    m_toggleBtn = new QPushButton("OFF", this);
+    m_toggleBtn = new QPushButton("OFF", panel);
     m_toggleBtn->setMinimumWidth(60);
     m_toggleBtn->setFixedHeight(K4Styles::Dimensions::ButtonHeightMedium);
     m_toggleBtn->setCursor(Qt::PointingHandCursor);
     m_toggleBtn->setStyleSheet(K4Styles::menuBarButtonSmall());
 
-    // NR engine toggle — only shown for NrAdjust. Tapping flips LMS <-> NR+ (SSNR).
-    m_nrEngineBtn = new QPushButton("LMS", this);
+    // NR engine toggle — only shown for NrAdjust. Tapping flips LMS <-> SSNR. WHY "SSNR" and not
+    // "NR+": that is what the K4's own NR ADJUST group calls the engine. NR+ is the name of the
+    // VFO indicator (VFOWidget::setNR), which the radio also shows that way.
+    m_nrEngineBtn = new QPushButton("LMS", panel);
     m_nrEngineBtn->setMinimumWidth(60);
     m_nrEngineBtn->setFixedHeight(K4Styles::Dimensions::ButtonHeightMedium);
     m_nrEngineBtn->setCursor(Qt::PointingHandCursor);
@@ -47,7 +52,7 @@ void FeatureMenuBar::setupUi() {
     m_nrEngineBtn->hide();
 
     // Extra button (only shown for NB LEVEL - "FILTER NONE/NARROW/WIDE")
-    m_extraBtn = new QPushButton(nbFilterText(m_nbFilter), this);
+    m_extraBtn = new QPushButton(nbFilterText(m_nbFilter), panel);
     m_extraBtn->setMinimumWidth(90);
     m_extraBtn->setFixedHeight(K4Styles::Dimensions::ButtonHeightMedium);
     m_extraBtn->setCursor(Qt::PointingHandCursor);
@@ -55,20 +60,32 @@ void FeatureMenuBar::setupUi() {
     m_extraBtn->hide(); // Hidden by default
 
     // Value display — non-interactive QPushButton so text rendering matches buttons
-    m_valueLabel = new QPushButton("0", this);
+    m_valueLabel = new QPushButton("0", panel);
     m_valueLabel->setFixedHeight(K4Styles::Dimensions::ButtonHeightMedium);
     m_valueLabel->setMinimumWidth(80);
+    // The one item that may grow: it absorbs the space a hidden RESET key leaves behind (fitToRow).
+    m_valueLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_valueLabel->setFocusPolicy(Qt::NoFocus);
     m_valueLabel->setStyleSheet(K4Styles::popupValueLabel(K4Styles::Colors::TextPrimary));
 
+    // SSNR noise-floor reset — only shown for NrAdjust with SSNR selected. WHY after the value:
+    // that is where the K4 puts it (NR ADJUST | ON | SSNR | n | RESET | - | +), and the bar mirrors
+    // the radio's own control group.
+    m_resetBtn = new QPushButton("RESET", panel);
+    m_resetBtn->setMinimumWidth(60);
+    m_resetBtn->setFixedHeight(K4Styles::Dimensions::ButtonHeightMedium);
+    m_resetBtn->setCursor(Qt::PointingHandCursor);
+    m_resetBtn->setStyleSheet(K4Styles::menuBarButtonSmall());
+    m_resetBtn->hide();
+
     // Decrement button
-    m_decrementBtn = new QPushButton("-", this);
+    m_decrementBtn = new QPushButton("-", panel);
     m_decrementBtn->setFixedSize(K4Styles::Dimensions::ButtonHeightLarge, K4Styles::Dimensions::ButtonHeightMedium);
     m_decrementBtn->setCursor(Qt::PointingHandCursor);
     m_decrementBtn->setStyleSheet(K4Styles::menuBarButtonSmall());
 
     // Increment button
-    m_incrementBtn = new QPushButton("+", this);
+    m_incrementBtn = new QPushButton("+", panel);
     m_incrementBtn->setFixedSize(K4Styles::Dimensions::ButtonHeightLarge, K4Styles::Dimensions::ButtonHeightMedium);
     m_incrementBtn->setCursor(Qt::PointingHandCursor);
     m_incrementBtn->setStyleSheet(K4Styles::menuBarButtonSmall());
@@ -79,6 +96,7 @@ void FeatureMenuBar::setupUi() {
     layout->addWidget(m_nrEngineBtn, 0, Qt::AlignVCenter);
     layout->addWidget(m_extraBtn, 0, Qt::AlignVCenter);
     layout->addWidget(m_valueLabel, 0, Qt::AlignVCenter);
+    layout->addWidget(m_resetBtn, 0, Qt::AlignVCenter);
     layout->addWidget(m_decrementBtn, 0, Qt::AlignVCenter);
     layout->addWidget(m_incrementBtn, 0, Qt::AlignVCenter);
 
@@ -88,6 +106,7 @@ void FeatureMenuBar::setupUi() {
     connect(m_incrementBtn, &QPushButton::clicked, this, &FeatureMenuBar::incrementRequested);
     connect(m_extraBtn, &QPushButton::clicked, this, &FeatureMenuBar::extraButtonClicked);
     connect(m_nrEngineBtn, &QPushButton::clicked, this, &FeatureMenuBar::nrEngineToggleRequested);
+    connect(m_resetBtn, &QPushButton::clicked, this, &FeatureMenuBar::ssnrResetRequested);
 }
 
 void FeatureMenuBar::showForFeature(Feature feature, QWidget *anchor) {
@@ -99,12 +118,30 @@ void FeatureMenuBar::showForFeature(Feature feature, QWidget *anchor) {
 }
 
 void FeatureMenuBar::fitToRow() {
-    // The row's own width — keys hidden for this feature drop out — without the shadow margins.
+    // The row's own width — keys hidden for this feature drop out. The row lives on the content
+    // panel, whose size hint is the card's, with no shadow margin in it.
     // invalidate() drops the row's cached size hint, which may still hold the last feature's keys.
-    const int sm = K4Styles::Dimensions::ShadowMargin;
-    layout()->invalidate();
-    m_cardSize =
-        QSize(layout()->sizeHint().width() - 2 * sm, K4Styles::Dimensions::ButtonHeightMedium + 2 * CardPaddingV);
+    QLayout *row = contentPanel()->layout();
+    row->invalidate();
+    int rowWidth = row->sizeHint().width();
+
+    // WHY the RESET key is paid for even while hidden: switching LMS <-> SSNR would otherwise
+    // resize the whole bar and shift every key sideways under the operator's cursor. The card keeps
+    // the width of its widest state and the value label (the one expanding item) takes the slack,
+    // so only the number's field grows when RESET goes away.
+    //
+    // WHY isHidden() and not isVisible(): this runs before the bar is shown, where every child
+    // reports invisible, and WHY the row is measured with the key put back rather than its width
+    // added: the layout's own arithmetic is the only thing that gets the spacing right.
+    if (m_currentFeature == NrAdjust && m_resetBtn->isHidden()) {
+        m_resetBtn->setVisible(true);
+        row->invalidate();
+        rowWidth = row->sizeHint().width();
+        m_resetBtn->hide();
+        row->invalidate();
+    }
+
+    m_cardSize = QSize(rowWidth, K4Styles::Dimensions::ButtonHeightMedium + 2 * CardPaddingV);
     initPopup();
 }
 
@@ -138,6 +175,7 @@ void FeatureMenuBar::updateForFeature() {
         m_titleLabel->setText("ATTENUATOR");
         m_extraBtn->hide();
         m_nrEngineBtn->hide();
+        m_resetBtn->hide();
         m_valueUnit = " dB";
         break;
     case NbLevel:
@@ -145,19 +183,24 @@ void FeatureMenuBar::updateForFeature() {
         m_extraBtn->setText(nbFilterText(m_nbFilter));
         m_extraBtn->show();
         m_nrEngineBtn->hide();
+        m_resetBtn->hide();
         m_valueUnit = "";
         break;
     case NrAdjust:
         m_titleLabel->setText("NR ADJUST");
         m_extraBtn->hide();
-        m_nrEngineBtn->setText(m_nrEngine == Ssnr ? "NR+" : "LMS");
+        m_nrEngineBtn->setText(m_nrEngine == Ssnr ? "SSNR" : "LMS");
         m_nrEngineBtn->show();
+        // The noise-floor reset belongs to SSNR; LMS has nothing to reset, and the K4 shows no
+        // RESET key in LMS either.
+        m_resetBtn->setVisible(m_nrEngine == Ssnr);
         m_valueUnit = "";
         break;
     case ManualNotch:
         m_titleLabel->setText("MANUAL NOTCH");
         m_extraBtn->hide();
         m_nrEngineBtn->hide();
+        m_resetBtn->hide();
         m_valueUnit = " Hz";
         break;
     }
@@ -171,8 +214,9 @@ void FeatureMenuBar::setNrEngine(NrEngine engine) {
         return;
     m_nrEngine = engine;
     if (m_currentFeature == NrAdjust) {
-        m_nrEngineBtn->setText(m_nrEngine == Ssnr ? "NR+" : "LMS");
-        refitWhileShown();
+        m_nrEngineBtn->setText(m_nrEngine == Ssnr ? "SSNR" : "LMS");
+        m_resetBtn->setVisible(m_nrEngine == Ssnr);
+        refitWhileShown(); // the RESET key appearing/leaving changes the row's width
     }
 }
 
@@ -199,6 +243,6 @@ QString FeatureMenuBar::nbFilterText(int filter) {
 
 void FeatureMenuBar::paintContent(QPainter &painter, const QRect &contentRect) {
     // Delimiters after each group; none after the +/- pair at the end. Hidden keys draw none.
-    paintCompactRowFrame(painter, contentRect, {m_titleLabel, m_toggleBtn, m_nrEngineBtn, m_extraBtn, m_valueLabel},
-                         RowSpacing);
+    paintCompactRowFrame(painter, contentRect,
+                         {m_titleLabel, m_toggleBtn, m_nrEngineBtn, m_extraBtn, m_valueLabel, m_resetBtn}, RowSpacing);
 }

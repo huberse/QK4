@@ -343,19 +343,23 @@ void RadioSettings::setTextDecodeFontSize(bool subRx, int sizePx) {
     m_settings.sync();
 }
 
-int RadioSettings::waterfallSpeedSeconds() const {
-    const int seconds = m_settings.value("display/waterfallSpeedSeconds", WaterfallGeometry::SpeedFill).toInt();
-    return WaterfallGeometry::isSpeedStep(seconds) ? seconds : WaterfallGeometry::SpeedFill;
+int RadioSettings::waterfallSpeedLevel() const {
+    // WHY a third key and not either older one: display/waterfallSpeedSeconds held seconds and
+    // display/waterfallSpeedStep held a signed row height, and the same small integers mean
+    // something else again as a level - a saved 2 would read as the 2x fold under one scheme and
+    // the second-slowest level under this one. Both old keys are left where they are and ignored;
+    // anyone who had set SPEED starts again at Fill.
+    return WaterfallGeometry::clampSpeedLevel(
+        m_settings.value("display/waterfallSpeedLevel", WaterfallGeometry::SpeedLevelFill).toInt());
 }
 
-void RadioSettings::setWaterfallSpeedSeconds(int seconds) {
-    if (!WaterfallGeometry::isSpeedStep(seconds))
-        seconds = WaterfallGeometry::SpeedFill;
-    if (waterfallSpeedSeconds() == seconds)
+void RadioSettings::setWaterfallSpeedLevel(int level) {
+    const int clamped = WaterfallGeometry::clampSpeedLevel(level);
+    if (waterfallSpeedLevel() == clamped)
         return;
-    m_settings.setValue("display/waterfallSpeedSeconds", seconds);
+    m_settings.setValue("display/waterfallSpeedLevel", clamped);
     m_settings.sync();
-    emit waterfallSpeedChanged(seconds);
+    emit waterfallSpeedChanged(clamped);
 }
 
 int RadioSettings::iaruRegion() const {

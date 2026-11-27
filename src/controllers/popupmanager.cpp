@@ -127,6 +127,7 @@ PopupManager::PopupManager(RadioState *radioState, ConnectionController *connect
 
     // --- Band popup ---
     connect(m_bandPopup, &BandPopupWidget::bandSelected, this, &PopupManager::bandSelected);
+    connect(m_bandPopup, &BandPopupWidget::memoryRecallRequested, this, &PopupManager::memoryRecallRequested);
     connect(m_bandPopup, &BandPopupWidget::closed, this, [this]() {
         if (m_bottomMenuBar)
             m_bottomMenuBar->setBandActive(false);
@@ -188,6 +189,10 @@ PopupManager::PopupManager(RadioState *radioState, ConnectionController *connect
 
 void PopupManager::setBottomMenuBar(BottomMenuBar *bottomMenuBar) {
     m_bottomMenuBar = bottomMenuBar;
+}
+
+void PopupManager::setMemoryModel(MemoryModel *model) {
+    m_bandPopup->setMemoryModel(model);
 }
 
 void PopupManager::setVfos(VFOWidget *vfoA, VFOWidget *vfoB) {
@@ -470,17 +475,24 @@ void PopupManager::wireDisplayPopup() {
 
     // Waterfall SPEED - / +: a QK4 setting, nothing sent to the radio. Both panadapters and this popup
     // follow RadioSettings::waterfallSpeedChanged.
-    const auto stepWaterfallSpeed = [](int delta) {
+    const auto stepWaterfallSpeed = [this](int delta) {
         RadioSettings *settings = RadioSettings::instance();
-        settings->setWaterfallSpeedSeconds(WaterfallGeometry::stepSpeed(settings->waterfallSpeedSeconds(), delta));
+        const int from = settings->waterfallSpeedLevel();
+        // The panadapter skips the levels its current height is too short for, so a small window or
+        // a spectrum-heavy #WFH split gets a shorter ladder rather than settings that cannot work.
+        settings->setWaterfallSpeedLevel(m_spectrum ? m_spectrum->speedLevelAfter(from, delta)
+                                                    : WaterfallGeometry::clampSpeedLevel(from + delta));
     };
     connect(m_displayPopup, &DisplayPopupWidget::waterfallSpeedIncrementRequested, this,
             [stepWaterfallSpeed]() { stepWaterfallSpeed(+1); });
     connect(m_displayPopup, &DisplayPopupWidget::waterfallSpeedDecrementRequested, this,
             [stepWaterfallSpeed]() { stepWaterfallSpeed(-1); });
-    m_displayPopup->setWaterfallSpeed(RadioSettings::instance()->waterfallSpeedSeconds());
-    connect(RadioSettings::instance(), &RadioSettings::waterfallSpeedChanged, m_displayPopup,
-            &DisplayPopupWidget::setWaterfallSpeed);
+    // The key reads the level itself - a plain 1..10. WHY not the seconds it comes to: those move
+    // with the window height, the #WFH split and the radio's measured frame rate, so the key changed
+    // on its own while nothing was touched. They stay in the qk4.spectrum.diag line instead.
+    const auto showWaterfallSpeed = [this](int level) { m_displayPopup->setWaterfallSpeedLevel(level); };
+    showWaterfallSpeed(RadioSettings::instance()->waterfallSpeedLevel());
+    connect(RadioSettings::instance(), &RadioSettings::waterfallSpeedChanged, m_displayPopup, showWaterfallSpeed);
 
     // Span +/- (per-VFO selection). + zooms in, - zooms out.
     auto adjustSpan = [this](bool zoomIn) {

@@ -947,6 +947,19 @@ void PanadapterRhiWidget::render(QRhiCommandBuffer *cb) {
         // advanced once it holds them all. Until then it is the write head, which is never drawn.
         if (++m_framesInRow >= m_framesPerRow) {
             m_framesInRow = 0;
+            // The ring is about to jump a whole row. Start the clock that closes the picture's
+            // remaining travel to zero over the row interval, so the jump is spread across the
+            // display refreshes in between instead of landing in one lurch.
+            //
+            // WHY this is set and not incremented: the clock restarts here too, so the residual
+            // always describes the travel of THIS advance, measured from the moment it happened.
+            // Incrementing accumulated a row per frame while the clock kept resetting, so the
+            // residual grew without bound, dragged V back through the whole ring, and the shader's
+            // tap clamp pinned every row to one - the waterfall became vertical streaks of a single
+            // spectrum (bench, 2026-11-26). At most one row is committed per render, so this is
+            // one advance by construction.
+            m_scrollRowsAdvanced = 1;
+            m_scrollClock.restart();
             QRhiTextureSubresourceUploadDescription rowUpload(
                 m_waterfallData.constData() + static_cast<qsizetype>(m_waterfallWriteRow) * m_textureWidth,
                 m_textureWidth);
@@ -965,13 +978,27 @@ void PanadapterRhiWidget::render(QRhiCommandBuffer *cb) {
     // above devicePxPerRow.
     updateDevicePxPerRow();
     const int pixelRows =
-        WaterfallGeometry::visibleRowsFor(waterfallHeight, m_waterfallHistory, MIN_VISIBLE_ROWS, m_devicePxPerRow);
+        WaterfallGeometry::visibleRowsFor(waterfallHeight, m_waterfallHistory, MIN_VISIBLE_ROWS, m_framebufferPerPanel);
     // SPEED: Fill keeps one row per pixel row; a number of seconds shows fewer, taller rows or folds
     // frames together. Applied to the rows committed from the next frame on.
+    // Exact: the SPEED step is already the whole number the plan used to have to round to, so there
+    // is no measured rate in it and no boundary for the plan to hop across.
+    m_pixelRows = pixelRows;
     const WaterfallGeometry::SpeedPlan plan =
-        WaterfallGeometry::speedPlanFor(pixelRows, m_planLineRateHz, m_waterfallSpeedSeconds);
+        WaterfallGeometry::speedPlanFor(pixelRows, m_waterfallSpeedLevel, devicePixelRatioF(), m_framebufferPerPanel);
+    // WHY a row-count change keeps the history, where this once restarted it. Both the pixels and
+    // the rows scale with the window, so a row stays at the same distance from the newest whatever
+    // the height: growing the window REVEALS older rows and shrinking it hides them, and nothing is
+    // redrawn at a scale it was not captured at (test_waterfallgeometry's
+    // aRowCountChangePreservesTheHistory pins it at Fill and at every fast step). The slide Mike saw
+    // on 2026-11-25 was the old plan's rounding boundary - 693/447 sitting at 1.55 against a
+    // boundary at 1.50 - which flipped the row height, and with it the whole picture, on the
+    // smallest wander in the measured rate. The step is chosen outright now, so there is no boundary
+    // left and no reason to throw the history away. Restarting it here instead blanked the waterfall
+    // on every frame of a window drag.
     m_visibleRows = plan.visibleRows;
     m_framesPerRow = plan.framesPerRow;
+    m_pixelRowsPerRow = plan.pixelRowsPerRow;
     // Row edges onto the panel's pixel grid. The waterfall's bottom edge is this widget's bottom
     // edge (QRhi viewports are bottom-left), placed in the window's framebuffer: the window's own
     // origin is a whole number of points, so it never shifts the grid; the widget's position inside
@@ -981,11 +1008,32 @@ void PanadapterRhiWidget::render(QRhiCommandBuffer *cb) {
     // The shift is in rows; a row SPEED draws k pixel rows tall needs a k-th of it to put its edges on
     // the same physical-pixel grid.
     const float rowShift =
-        WaterfallGeometry::rowShiftFor(waterfallBottomRow, m_devicePxPerRow) / static_cast<float>(plan.pixelRowsPerRow);
+        WaterfallGeometry::rowShiftFor(waterfallBottomRow, m_devicePxPerRow) / (std::max)(1.0f, plan.pixelRowsPerRow);
     m_waterfallRowShift = rowShift;
-    // WHY: a shifted window shows a partial row older than the oldest; keep that row off the write head.
-    if (rowShift != 0.0f)
-        m_visibleRows = (std::min)(m_visibleRows, m_waterfallHistory - 2);
+
+    // The sub-row scroll residual for this frame: how much of the last row advance has yet to be
+    // travelled, in ring fractions. Measured against the row interval the frames are actually
+    // arriving at, so it closes exactly as the next row lands.
+    const double msPerRow = m_lineRateHz > 0.0 ? 1000.0 * m_framesPerRow / m_lineRateHz : 0.0;
+    const double sinceRow = m_scrollClock.isValid() ? static_cast<double>(m_scrollClock.nsecsElapsed()) / 1e6 : 0.0;
+    m_waterfallScrollPhase =
+        WaterfallGeometry::scrollPhaseFor(m_scrollRowsAdvanced, m_waterfallHistory, sinceRow, msPerRow);
+    if (m_waterfallScrollPhase == 0.0f)
+        m_scrollRowsAdvanced = 0;
+
+    // WHY three rows and not one: both rowShift and the scroll residual sample below the oldest
+    // visible row, and the shader's cubic kernel reaches one row further again. Keeping that slack
+    // off the write head is what stops a row still being built from bleeding into the picture.
+    if (rowShift != 0.0f || m_waterfallScrollPhase != 0.0f)
+        m_visibleRows = (std::min)(m_visibleRows, m_waterfallHistory - 3);
+
+    // Keep presenting while the residual closes, so the travel is drawn at the display's cadence
+    // rather than only when the next row arrives. Qt: "Calling update() from within render() will
+    // lead to updating continuously, throttled by vsync" (QRhiWidget::render, 6.10 docs) - so this
+    // is a vsync-paced loop, not a spin, and it ends itself the moment the phase reaches zero,
+    // which is what keeps an idle panadapter free.
+    if (m_waterfallScrollPhase != 0.0f)
+        update();
 
     // Logged here rather than earlier in the frame: the geometry line reports pxPerRow, which is
     // only meaningful once the visible row count for this frame has been chosen.
@@ -1016,6 +1064,12 @@ void PanadapterRhiWidget::render(QRhiCommandBuffer *cb) {
     // Layout comes from RhiUtils so it cannot drift from the shaders or from the mini-pan.
     // Rows store palette positions fixed at capture (updateWaterfallData), so the shader passes them
     // through: a REF or #WBS change recolours only rows drawn after it.
+    // Bins one column of the waterfall covers. Above one the shader keeps their peak instead of
+    // blending the two nearest, so a one-bin carrier cannot be sampled out of the picture at a span
+    // wide enough that columns are scarcer than bins.
+    const float binsPerPixel =
+        w > 0.0f ? binCount * qMin(1.0f, tierSpanHz > 0.0f ? spanHz / tierSpanHz : 1.0f) / w : 0.0f;
+
     const WaterfallGeometry::ColorUniforms color{};
     RhiUtils::WaterfallUniforms waterfallUniforms = {scrollOffset,
                                                      binCount,
@@ -1027,8 +1081,8 @@ void PanadapterRhiWidget::render(QRhiCommandBuffer *cb) {
                                                      color.colorLow,
                                                      color.colorGain,
                                                      rowShift,
-                                                     0.0f,
-                                                     0.0f};
+                                                     m_waterfallScrollPhase,
+                                                     binsPerPixel};
     rub->updateDynamicBuffer(m_gpu.waterfallUniformBuffer.get(), 0, sizeof(waterfallUniforms), &waterfallUniforms);
 
     if (!m_currentSpectrum.isEmpty()) {
@@ -1454,20 +1508,25 @@ void PanadapterRhiWidget::noteLineCommitted() {
             const double hz = 1e9 / static_cast<double>(ns);
             m_lineRateHz = m_lineSamples == 0 ? hz : m_lineRateHz + 0.1 * (hz - m_lineRateHz);
             ++m_lineSamples;
-            const bool settled = m_lineSamples >= 10;
-            if (settled &&
-                (m_planLineRateHz <= 0.0 || std::abs(m_lineRateHz - m_planLineRateHz) > 0.1 * m_planLineRateHz))
-                m_planLineRateHz = m_lineRateHz;
         }
     }
     m_lineClock.restart();
 }
 
-void PanadapterRhiWidget::setWaterfallSpeedSeconds(int seconds) {
-    if (m_waterfallSpeedSeconds != seconds) {
-        m_waterfallSpeedSeconds = seconds;
+void PanadapterRhiWidget::setWaterfallSpeedLevel(int level) {
+    const int clamped = WaterfallGeometry::clampSpeedLevel(level);
+    if (m_waterfallSpeedLevel != clamped) {
+        m_waterfallSpeedLevel = clamped;
         update();
     }
+}
+
+int PanadapterRhiWidget::speedLevelAfter(int level, int delta) const {
+    // Before the first frame there is no row count to judge against; the clamp alone then applies,
+    // and the next frame's geometry will withdraw anything that does not fit.
+    const int rows = m_pixelRows > 0 ? m_pixelRows : MIN_VISIBLE_ROWS;
+    return WaterfallGeometry::stepSpeedLevel(level, delta, rows, MIN_VISIBLE_ROWS, devicePixelRatioF(),
+                                             m_framebufferPerPanel);
 }
 
 void PanadapterRhiWidget::logTierCrossing(qint32 oldSampleRate, qint32 newSampleRate, qint32 newTierSpanHz) {
@@ -1513,25 +1572,57 @@ void PanadapterRhiWidget::logRenderGeometry(const QSize &outputSize) {
     // so it moves pxPerRow further than resizing the window does. Treat a ratio change as a
     // geometry change or the most direct control over the artifact would go unrecorded.
     const bool haveBins = m_waterfallTierSpanHz > 0.0f && m_waterfallTierBinCount > 0;
+    // WHY the row count and row height are watched too: the SPEED plan can change them with the
+    // output size, the split and the row shift all unmoved, and that is precisely the event worth
+    // catching - it is what moves the whole waterfall up the screen or back down. Leaving them out
+    // meant the one thing being hunted printed nothing (2026-11-25).
     const bool sameGeometry = outputSize == m_lastLoggedOutputSize &&
                               qFuzzyCompare(m_spectrumRatio, m_lastLoggedSpectrumRatio) &&
-                              m_waterfallRowShift == m_lastLoggedRowShift;
+                              m_waterfallRowShift == m_lastLoggedRowShift && m_visibleRows == m_lastLoggedVisibleRows &&
+                              m_pixelRowsPerRow == m_lastLoggedPixelRowsPerRow;
     if (sameGeometry && (m_geometryLoggedWithBins || !haveBins))
         return;
     m_lastLoggedOutputSize = outputSize;
     m_lastLoggedSpectrumRatio = m_spectrumRatio;
     m_lastLoggedRowShift = m_waterfallRowShift;
+    m_lastLoggedVisibleRows = m_visibleRows;
+    m_lastLoggedPixelRowsPerRow = m_pixelRowsPerRow;
     m_geometryLoggedWithBins = haveBins;
 
-    const float waterfallHeightPx = static_cast<float>(outputSize.height()) * (1.0f - m_spectrumRatio);
+    // The SAME value render() uses, derived as the remainder of the split rather than truncated a
+    // second time from the ratio: the two expressions differ by a pixel for most window heights, and
+    // a diagnostic that disagrees with the renderer by a pixel is worse than none.
+    const float spectrumHeightPx = std::floor(static_cast<float>(outputSize.height()) * m_spectrumRatio);
+    const float waterfallHeightPx = static_cast<float>(outputSize.height()) - spectrumHeightPx;
     const float pxPerRow = m_visibleRows > 0 ? waterfallHeightPx / m_visibleRows : 0.0f;
 
-    // Rows follow physical pixel height, so pxPerRow is ~devicePxPerRow; anything above means a
-    // clamp bit: the window is either taller than the stored rows or shorter than MIN_VISIBLE_ROWS.
-    const float perPhysical = pxPerRow / static_cast<float>(m_devicePxPerRow);
-    const char *verdict = perPhysical <= 1.05f ? "1:1 physical"
-                          : perPhysical < 2.0f ? "above 1:1, clamped by stored rows"
-                                               : "well above 1:1, blur returning";
+    // Rows follow PANEL pixels, so pxPerRow is ~framebufferPerPanel and the ratio below is 1:1
+    // against the panel, not against the framebuffer. Judging it against the old whole-number
+    // devicePxPerRow reported "1:1 physical" in a fractional scaled mode where it was really 0.64 of
+    // a panel pixel per row - the one case where the verdict mattered most.
+    // Judged against what the current step ASKED for, not against one panel pixel: at SPEED 1/5 on
+    // a 2x panel a row is meant to be ten framebuffer pixels tall, and calling that "blur
+    // returning" reported the setting working as a fault.
+    const float wantedPxPerRow = static_cast<float>(m_framebufferPerPanel > 0.0 ? m_framebufferPerPanel : 1.0) *
+                                 (std::max)(1.0f, m_pixelRowsPerRow);
+    const float perPhysical = wantedPxPerRow > 0.0f ? pxPerRow / wantedPxPerRow : pxPerRow;
+    const char *verdict = perPhysical <= 1.05f ? "as asked"
+                          : perPhysical < 2.0f ? "above it, clamped by stored rows"
+                                               : "well above it, blur returning";
+
+    // What limits how smoothly the picture moves at this step. The sub-row scroll spreads each row
+    // advance across the display's refreshes, so drawing is no longer the constraint - but it cannot
+    // add detail between moments the radio never sent. Past about two physical pixels per arriving
+    // row, more frames is the only thing that helps, and Display FPS in the MENU is where the
+    // operator raises it (QK4 never writes #FPS unasked).
+    // Seconds of history on screen: a debug number only. The SPEED key shows a bare level, because
+    // this one moves with the window height, the #WFH split and the measured frame rate.
+    const double secondsOnScreen = WaterfallGeometry::secondsOnScreen(
+        m_visibleRows, m_waterfallSpeedLevel, m_lineRateHz, devicePixelRatioF(), m_framebufferPerPanel);
+
+    const char *smoothness = m_pixelRowsPerRow <= 2.0f
+                                 ? "frame-paced"
+                                 : "frame-limited (raise Display FPS in the MENU for a smoother fast step)";
 
     const float visibleBins = m_waterfallTierSpanHz > 0.0f
                                   ? static_cast<float>(m_waterfallTierBinCount) *
@@ -1547,11 +1638,15 @@ void PanadapterRhiWidget::logRenderGeometry(const QSize &outputSize) {
             qPrintable(QString::asprintf("GEOMETRY    output %dx%d px  dpr %g  framebuffer/panel %.3f  "
                                          "devicePxPerRow %d  rowShift %g  spectrumRatio %g  "
                                          "waterfall %.1f px  rows %d/%d visible/stored  "
-                                         "pxPerRow %.4f (%s)  visibleBins %.0f  pxPerBin %.2f",
+                                         "pxPerRow %.4f (%s)  visibleBins %.0f  pxPerBin %.2f  "
+                                         "SPEED level %d (%.1f s on screen)  lineRate %.2f Hz measured  "
+                                         "pixelRowsPerRow %.2f  framesPerRow %d  scrollPhase %g  "
+                                         "smoothness %s",
                                          outputSize.width(), outputSize.height(), devicePixelRatioF(),
                                          m_framebufferPerPanel, m_devicePxPerRow, m_waterfallRowShift, m_spectrumRatio,
                                          waterfallHeightPx, m_visibleRows, m_waterfallHistory, pxPerRow, verdict,
-                                         visibleBins, pxPerBin)));
+                                         visibleBins, pxPerBin, m_waterfallSpeedLevel, secondsOnScreen, m_lineRateHz,
+                                         m_pixelRowsPerRow, m_framesPerRow, m_waterfallScrollPhase, smoothness)));
 }
 
 void PanadapterRhiWidget::updateDevicePxPerRow() {
@@ -1715,7 +1810,11 @@ void PanadapterRhiWidget::clear() {
     m_lineClock.invalidate(); // the first commit after a reconnect is not an interval
     m_lineSamples = 0;
     m_lineRateHz = 0.0;
-    m_planLineRateHz = 0.0;
+    m_pixelRowsPerRow = 1.0f;
+    m_pixelRows = 0;
+    m_scrollRowsAdvanced = 0;
+    m_waterfallScrollPhase = 0.0f;
+    m_scrollClock.invalidate();
     m_waterfallData.fill(0);
     m_rowTierSpanHz.fill(0.0f);
     m_waterfallNeedsFullClear = true;

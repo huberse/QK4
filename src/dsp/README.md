@@ -28,7 +28,7 @@ built in `render()` are not covered there.
 - `panadapter_rhi.{cpp,h}` — Main panadapter (spectrum + waterfall). Click-tune, passband overlays, DX spot overlays, TX markers. Naturally large (RHI pipeline + buffer management).
 - `minipan_rhi.{cpp,h}` — `MiniPanRhiWidget`, the per-VFO mini-pan. Its frequency axis is each MiniPAN frame's own centre and span (3 kHz in CW, 12 kHz in DATA-A, chosen by the radio; `docs/k4-protocol-quirks.md` section 15), and its passband, marker, notch and RTTY space line are placed on that axis by the panadapter's rules in `SpectrumGeometry`, from the dial the controller reports.
 - `panadapter_constants.h` — Shared rendering parameters: RTTY shift, grid cell size, line widths, dash pattern. Texture and history dimensions are **not** here; they live in `panadapter_rhi.h` (`BASE_TEXTURE_WIDTH`, `MAX_WATERFALL_HISTORY`).
-- `waterfallgeometry.{cpp,h}` — `WaterfallGeometry::` namespace. Which stored waterfall row each screen pixel shows (visible-row count, rows drawn one per physical pixel — two device pixels when macOS halves a HiDPI framebuffer onto the panel, with row edges shifted onto the panel's pixel grid wherever the widget sits — ring offsets, the uniforms `waterfall.vert` consumes), and which palette colour a level gets (the colour window from REF, SCALE and `#WBS`, the byte a row captures, the shader's `colorLow`/`colorGain`). Also SPEED, the seconds of history on screen (`speedPlanFor`: Fill is one row per pixel row; faster shows fewer, taller rows; slower folds frames into a row by each bin's peak, `foldPeak`), a QK4 setting that never changes `#FPS`. Mirrors the shaders' math so both can be tested without a GPU; covered by `test_waterfallgeometry`.
+- `waterfallgeometry.{cpp,h}` — `WaterfallGeometry::` namespace. Which stored waterfall row each screen pixel shows (visible-row count, rows drawn one per **panel** pixel using PanelScale's real-valued framebuffer-to-panel ratio — so macOS's fractional "scaled" modes get one row per panel pixel instead of one per framebuffer pixel, which the display pipeline used to merge — with row edges shifted onto the panel's grid wherever the widget sits for the whole-factor case, ring offsets, the uniforms `waterfall.vert` consumes), and which palette colour a level gets (the colour window from REF, SCALE and `#WBS`, the byte a row captures, the shader's `colorLow`/`colorGain`). Also SPEED (`SpeedLevels`, `speedPlanFor`), a QK4 setting that never changes `#FPS`: the operator picks a level **1 (slowest) to 10 (fastest)** and that bare number is all the key shows. Level 3 is Fill, one row per **panel** pixel — the sharpest and longest history the display can hold; levels 1–2 fold 3 and 2 frames into a row by each bin's peak (`foldPeak`); levels 4–10 are vertical magnifications counted in **logical** pixels (`physicalRowHeightFor`) so the picture travels at the same visible speed at any device pixel ratio. The number is a fixed index, never renumbered: a level the window is too short for, or one whose rows would be no taller than Fill's, is withdrawn (`speedLevelFits`/`stepSpeedLevel`). Seconds of history are **deliberately not shown** — they move with the window height, the `#WFH` split and the measured frame rate, so a seconds-valued key changed on its own; `secondsOnScreen` survives for the `qk4.spectrum.diag` line alone. `scrollPhaseFor` is the sub-row scroll residual that closes a row advance to zero over the measured row interval: the ring jumps a whole row when one arrives, and this spreads the travel across the display refreshes in between, which is what stops the fast steps lurching. A row height therefore need not be a whole number of pixels, because `waterfall.frag` reconstructs rows with a cubic B-spline at a continuous phase instead of snapping each to a texel centre. Mirrors the shaders' math so both can be tested without a GPU; covered by `test_waterfallgeometry`.
 - `poweraverager.{cpp,h}` — `PowerAverager`: the radio's `#AVG n` as the mean power of each bin over the last n frames, in dB. Power, because averaging dB values pulled the noise ~2.5 dB low and flat; the last n frames, because a running power blend left a strong signal fading for over a second after it stopped. The K4 does not average the stream, so both pans run this client-side. Covered by `test_poweraverager`.
 - `spectrumgeometry.{cpp,h}` — `SpectrumGeometry::` namespace. The frequency axis: operating mode and DATA sub-mode as enums (parsed once in the setters, not compared as strings per frame), the CW display centre shared by the panadapter, its frequency-scale and band-plan overlays and click-tune, passband edges and marker position for primary and secondary VFO, frequency ↔ horizontal position on a display of a given centre and span (both widgets), the manual notch's frequency, the default CW pitch, and the bounds check on a PAN frame's wire-supplied bin count. Pure arithmetic on Qt Core, covered by `test_spectrumgeometry`.
 - `spectrumscale.{cpp,h}` — `SpectrumScale::` namespace. The amplitude axis: dBm → chart fraction, S-unit dBm values, and which values earn a label at a given size. Pure arithmetic, no widget dependency, covered by `test_spectrumscale`.
@@ -100,9 +100,29 @@ Byte 0 (-118 dBm) is the floor; much of the noise arrives as 0.
 Its window is its receiver's `[REF, REF + SCALE]` — `#REF` for Main, `#REF$` for Sub, the shared
 `#SCL` — through `SpectrumScale::normalizedForDb`, and its waterfall colours come from
 `WaterfallGeometry::colorWindowFor` with the same REF and `#WBS`. The K4 has no mini-pan REF or SCALE
-of its own (the Programmer's Reference lists only `#MP` / `#MP$`), and with the measured offset the
-mini-pan's noise sits at that REF (median -112 dBm against REF -110 on the K4D, 2026-10-30), so it
-lands on the bottom edge as on the panadapter. As there, nothing is subtracted: the old mini-pan read
+of its own (the Programmer's Reference lists only `#MP` / `#MP$`), so it borrows the receiver's.
+
+**REF is corrected for the bin width first** (`SpectrumScale::refOffsetForBinWidth`, 2026-11-26). A
+bin's level is power in that bin, so it scales with the bin's width, and REF only means anything at
+the resolution bandwidth it was derived for — AutoRef places the *main* pan's noise at REF. The
+mini-pan is 1024 bins over 3 or 12 kHz where the main pan is 1024 over a tier up to 384 kHz, so its
+bins can be thirty-two times narrower and its noise correspondingly lower. `SpectrumController`
+passes the main tier's Hz per bin down on every PAN frame and the mini-pan adds
+`10*log10(ownHzPerBin / mainHzPerBin)` to REF; the offset is 0 until both widths are known, which is
+exactly the old behaviour. Uncorrected, on 40 m against a 384 kHz tier the gap was 15 dB: the
+mini-pan's noise median (-113 dBm) sat half a dB *below* the bottom of a window built from REF -101,
+so the whole floor drew black at palette 0.000 while an S9+ voice peak reached only 0.68 (bench, K4D
+SN1641, 2026-11-26). Corrected, the noise sits at 0.28 and the peak at 0.97.
+`test_spectrumscale::miniPanNoiseLandsWhereTheMainPansDoesOnceRefIsCorrected` pins that geometry end
+to end.
+
+The byte-0 clipping above is not recoverable — a quarter to a third of the bins arrive there — so
+the bottom of the mini-pan's noise reads flatter than the panadapter's, and the clipped tail biases
+its median about 3 dB high against the main pan's noise. `qk4.spectrum.diag` prints a `MINIPAN` line
+once a second with the byte distribution, both bin widths, the offset and the palette positions
+reached; that line is how all of the above was measured.
+
+As on the panadapter, nothing is subtracted: the old mini-pan read
 `byte / 10` over a fixed window and removed a smoothed per-frame minimum, the tracker this README
 forbids. Smoothing is a `PowerAverager`, like the panadapter's.
 

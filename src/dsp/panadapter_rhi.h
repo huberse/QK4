@@ -13,6 +13,7 @@
 #include <array>
 #include <memory>
 #include "dsp/spectrumgeometry.h"
+#include "dsp/waterfallgeometry.h"
 #include "models/radiostate/spectrumdisplaystate.h"
 #include "utils/bandplan.h"
 #include "utils/wheelaccumulator.h"
@@ -63,7 +64,10 @@ public:
     // SPEED: seconds of history on screen, 0 = Fill (WaterfallGeometry::speedPlanFor). Never changes
     // the frame rate. Rows folded at a slower speed keep the time they hold; at a faster speed the
     // whole visible history is redrawn at the new row height.
-    void setWaterfallSpeedSeconds(int seconds);
+    void setWaterfallSpeedLevel(int level);
+    // The SPEED level `delta` places from `level`, skipping any the current window is too short for.
+    // Only this widget knows the row count, so the ladder's ends are its to decide.
+    int speedLevelAfter(int level, int delta) const;
     void setSpan(int spanHz);
     void setWaterfallHeight(int percent); // 0-100: percentage of display for waterfall
     int span() const { return m_spanHz; }
@@ -258,7 +262,11 @@ private:
     // sampled — the radio always sends 1024 bins, they are written 1:1 into the middle, and the
     // shader samples at exact texel centres — so width past that is alignment headroom, not
     // resolution. 8192 was measured and produced bit-identical output for twice the memory.
-    static constexpr int MAX_WATERFALL_HISTORY = 2048;
+    // WHY 4096 and not 2048: visibleRows is clamped to what is stored, and past that the rows
+    // stretch and the 1:1 sharpness is gone. A 4K panel with #WFH 100 (waterfall only, which the K4
+    // allows) asks for more than 2048 physical rows full-screen, so the ceiling was reachable on
+    // hardware. The ring is single-channel, so this costs 16 MB of texture instead of 8.
+    static constexpr int MAX_WATERFALL_HISTORY = 4096;
     static constexpr int MIN_VISIBLE_ROWS = 64;
     static constexpr int BASE_TEXTURE_WIDTH = 4096;
     int m_textureWidth = BASE_TEXTURE_WIDTH;
@@ -273,6 +281,8 @@ private:
     // V shift that puts row edges on the panel's pixel grid (WaterfallGeometry::rowShiftFor).
     float m_waterfallRowShift = 0.0f;
     float m_lastLoggedRowShift = 0.0f;
+    int m_lastLoggedVisibleRows = -1;
+    float m_lastLoggedPixelRowsPerRow = -1.0f;
     // What m_devicePxPerRow was derived from. Querying the OS enumerates display modes, so it runs
     // only when one of these changes, not per frame. The pointer is compared, never dereferenced.
     const QScreen *m_panelScaleScreen = nullptr;
@@ -282,16 +292,28 @@ private:
     bool m_waterfallNeedsUpdate = false;
     // SPEED (WaterfallGeometry::speedPlanFor). The row being built takes m_framesPerRow frames,
     // each bin's peak; m_framesInRow have been folded in so far.
-    int m_waterfallSpeedSeconds = 0;
+    int m_waterfallSpeedLevel = WaterfallGeometry::SpeedLevelFill;
     int m_framesPerRow = 1;
+    // Physical pixel rows each drawn row covers. Fractional at a fractional device pixel ratio,
+    // which the shader's cubic reconstruction handles; it is only the old texel snap that needed a
+    // whole number and turned 12.16 into rows of 12 and 13 sliding through the picture.
+    float m_pixelRowsPerRow = 1.0f;
+    // The row count the last render chose, so the SPEED ladder can be asked what fits this window
+    // without recomputing the geometry outside a frame.
+    int m_pixelRows = 0;
+    // Sub-row scroll: the ring advances a whole row the instant one arrives, and this closes the
+    // remaining travel to zero over the measured row interval so the picture moves instead of
+    // lurching (WaterfallGeometry::scrollPhaseFor).
+    QElapsedTimer m_scrollClock;
+    int m_scrollRowsAdvanced = 0;
+    float m_waterfallScrollPhase = 0.0f;
     int m_framesInRow = 0;
     int m_rowSpecSize = 0; // bins of the frames folded into the row being built
-    // How often frames become rows, measured: the K4 may send fewer frames than #FPS asked for.
-    // m_lineRateHz is smoothed; m_planLineRateHz only follows it past a 10 % dead band, so the plan
-    // (and the row height) does not hop with every late frame.
+    // How often frames become rows, measured and smoothed: the K4 may send fewer frames than the
+    // #FPS asked for. The plan does not use it - SPEED is a row height, chosen outright - so this is
+    // only what the SPEED key's seconds are worked out from.
     QElapsedTimer m_lineClock;
     double m_lineRateHz = 0.0;
-    double m_planLineRateHz = 0.0;
     int m_lineSamples = 0;
     void noteLineCommitted();
     bool m_waterfallNeedsFullClear = false;
